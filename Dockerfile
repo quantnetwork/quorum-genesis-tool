@@ -1,30 +1,47 @@
-# Use an official Node image (no NodeSource curl|bash)
-FROM node:22-bookworm-slim
+# quorum-k8s-hooks: the image the besu-genesis and besu-node chart hooks run in. The hooks use
+# quorum-genesis-tool, kubectl, the AWS CLI, jq and dig (the wait-peer-dns init container), and
+# nothing else, so the final image carries only those.
+#
+# Two stages: everything that is only needed to download and install (curl, unzip, the npm token)
+# stays in the build stage. Every download is pinned by version and checked against a SHA-256.
+# The base image is pinned by digest; update NODE_IMAGE, KUBECTL_* and AWSCLI_* together.
+
+# node:22-bookworm-slim (index digest, linux/amd64 and others)
+ARG NODE_IMAGE=node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070
+
+FROM ${NODE_IMAGE} AS build
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Optional: match your previous machine-id + kube dir
-RUN set -eux; \
-    mkdir -p /root/.kube; \
-    echo "fd97de6b91a121428112c52e5fe04a15" > /etc/machine-id
-
-# System deps you had (trimmed obsolete ones)
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends \
-      pkg-config ca-certificates gnupg lsb-release jq libc6-dev make curl wget \
-      vim dnsutils unzip libsodium-dev; \
+    apt-get install -y --no-install-recommends ca-certificates curl unzip; \
     rm -rf /var/lib/apt/lists/*
 
-# kubectl (same approach you used)
+# kubectl, within one minor version of the clusters (EKS 1.37). The checksum is dl.k8s.io's
+# kubectl.sha256 for this version.
+ARG KUBECTL_VERSION=v1.37.4
+ARG KUBECTL_SHA256=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
 RUN set -eux; \
-    KUBECTL_VERSION="$(curl -s https://storage.googleapis.com/kubernetes-release/release/stable.txt)"; \
-    curl -s "https://storage.googleapis.com/kubernetes-release/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" \
-      -o /usr/local/bin/kubectl; \
+    curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"; \
+    echo "${KUBECTL_SHA256}  /usr/local/bin/kubectl" | sha256sum -c -; \
     chmod a+x /usr/local/bin/kubectl
 
-# --- Install your package from GitHub Packages securely ---
-# These are set by your GitHub Actions build step:
+# AWS CLI v2. AWS publishes a PGP signature, not a checksum: the SHA-256 below is of the zip whose
+# .sig verified against the AWS CLI Team key (fingerprint FB5D B77F D5C1 18B8 0511 ADA8 A631 0ACC
+# 4672 475C, from the AWS CLI install guide). Re-verify the signature when changing the version.
+ARG AWSCLI_VERSION=2.43.6
+ARG AWSCLI_SHA256=c435cfde7e21708fb004da4e8cf18b6bb0a2b1da8069f542df5a62627759d794
+RUN set -eux; \
+    cd /tmp; \
+    curl -fsSLo awscliv2.zip "https://awscli.amazonaws.com/awscli-exe-linux-x86_64-${AWSCLI_VERSION}.zip"; \
+    echo "${AWSCLI_SHA256}  awscliv2.zip" | sha256sum -c -; \
+    unzip -q awscliv2.zip; \
+    ./aws/install --install-dir /usr/local/aws-cli --bin-dir /usr/local/bin; \
+    rm -rf aws awscliv2.zip
+
+# --- Install the package from GitHub Packages ---
+# These are set by the GitHub Actions build step:
 #   build-arg SCOPE=@quantnetwork
 #   build-arg PACKAGE=@quantnetwork/quorum-genesis-tool
 #   build-arg VERSION=<published version>
@@ -33,7 +50,7 @@ ARG PACKAGE=@quantnetwork/quorum-genesis-tool
 ARG VERSION
 
 # Pass the GitHub token as a BuildKit secret named "npm_token"
-# (workflow does: secrets: "npm_token=${{ secrets.GITHUB_TOKEN }}")
+# (workflow does: secrets: "npm_token=${{ secrets.GITHUB_TOKEN }}"). It never reaches the final image.
 RUN --mount=type=secret,id=npm_token \
     set -eux; \
     TOKEN="$(cat /run/secrets/npm_token)"; \
@@ -41,15 +58,32 @@ RUN --mount=type=secret,id=npm_token \
     NPM_CONFIG_USERCONFIG=/tmp/.npmrc npm i -g "${PACKAGE}@${VERSION}"; \
     rm -f /tmp/.npmrc
 
-# AWS CLI v2 (your original steps)
-RUN set -eux; \
-    curl -fsSLo awscliv2.zip "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip"; \
-    unzip awscliv2.zip; \
-    ./aws/install; \
-    rm -rf /var/lib/apt/lists/* aws awscliv2.zip
+FROM ${NODE_IMAGE}
 
-# Optional: basic smoke check (don’t fail build if it just prints help)
-RUN quorum-genesis-tool --help || true
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Optional: match your previous machine-id + kube dir
+RUN set -eux; \
+    mkdir -p /root/.kube; \
+    echo "fd97de6b91a121428112c52e5fe04a15" > /etc/machine-id
+
+# Only what the hooks run: jq, and dig (dnsutils) for the wait-peer-dns init container.
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates jq dnsutils; \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /usr/local/bin/kubectl /usr/local/bin/kubectl
+COPY --from=build /usr/local/aws-cli /usr/local/aws-cli
+COPY --from=build /usr/local/lib/node_modules/@quantnetwork /usr/local/lib/node_modules/@quantnetwork
+RUN set -eux; \
+    ln -s /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws; \
+    ln -s ../lib/node_modules/@quantnetwork/quorum-genesis-tool/index.js /usr/local/bin/quorum-genesis-tool; \
+    kubectl version --client; \
+    aws --version; \
+    jq --version; \
+    dig -v; \
+    quorum-genesis-tool --help >/dev/null
 
 # If this image is meant to run the CLI directly:
 ENTRYPOINT ["quorum-genesis-tool"]
