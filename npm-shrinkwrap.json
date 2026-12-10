@@ -1,12 +1,12 @@
 {
   "name": "@quantnetwork/quorum-genesis-tool",
-  "version": "0.2.21",
+  "version": "0.2.22",
   "lockfileVersion": 2,
   "requires": true,
   "packages": {
     "": {
       "name": "@quantnetwork/quorum-genesis-tool",
-      "version": "0.2.21",
+      "version": "0.2.22",
       "license": "Apache-2.0",
       "dependencies": {
         "argon2": "^0.40",
