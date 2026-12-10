@@ -1,0 +1,63 @@
+# Builds the quorum-k8s-hooks image from this pull request's code and smoke-tests it, without pushing
+# anything: every binary the besu chart hooks run works, the base image's npm, corepack and yarn are
+# gone, and quorum-genesis-tool generates a QBFT genesis inside the image. The package is `npm pack`ed
+# from the PR and installed from the build context (PACKAGE_TGZ in the Dockerfile), so nothing is
+# read from or published to GitHub Packages.
+name: Image (pull request)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build and smoke-test the image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803   # v6.1.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38   # v6.5.0
+        with: { node-version: 22 }
+      - name: Pack the package from this pull request
+        id: pack
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build   # as release.yaml does before publishing: prepare alone leaves out the templates
+          echo "tgz=$(npm pack --silent | tail -1)" >> "$GITHUB_OUTPUT"
+      - name: Build the image (not pushed)
+        env:
+          TGZ: ${{ steps.pack.outputs.tgz }}
+        run: |
+          set -euo pipefail
+          DOCKER_BUILDKIT=1 docker build --platform linux/amd64 --build-arg "PACKAGE_TGZ=$TGZ" -t quorum-k8s-hooks:pr .
+          docker image ls quorum-k8s-hooks:pr
+      - name: The hook binaries run
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh quorum-k8s-hooks:pr -euc '
+            kubectl version --client
+            aws --version
+            jq --version
+            dig -v
+            node --version
+            quorum-genesis-tool --help >/dev/null
+            for c in npm npx yarn yarnpkg corepack; do
+              if command -v "$c"; then echo "$c is still in the image"; exit 1; fi
+            done'
+      - name: Genesis generation works
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint sh quorum-k8s-hooks:pr -euc '
+            out=$(quorum-genesis-tool --consensus qbft --chainID 1337 --blockperiod 5 --requestTimeout 10 \
+              --epochLength 30000 --difficulty 1 --gasLimit 0xFFFFFF \
+              --coinbase 0x0000000000000000000000000000000000000000 \
+              --validators 4 --members 0 --bootnodes 0 --outputPath /tmp/generated | tail -1)
+            dir=${out#Artifacts in folder: }
+            ls "$dir"
+            jq -e ".config.qbft" "$dir/besu/genesis.json" >/dev/null
+            for i in 0 1 2 3; do test -s "$dir/validator$i/nodekey"; done
+            echo "QBFT genesis and 4 validator keys generated in $dir"'

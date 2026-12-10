@@ -45,18 +45,26 @@ RUN set -eux; \
 #   build-arg SCOPE=@quantnetwork
 #   build-arg PACKAGE=@quantnetwork/quorum-genesis-tool
 #   build-arg VERSION=<published version>
+# The pull request build (image-pr.yml) instead sets PACKAGE_TGZ to the `npm pack` of the PR's code,
+# a file in the build context, so it tests the code under review without publishing anything.
 ARG SCOPE=@quantnetwork
 ARG PACKAGE=@quantnetwork/quorum-genesis-tool
 ARG VERSION
+ARG PACKAGE_TGZ=
 
 # Pass the GitHub token as a BuildKit secret named "npm_token"
 # (workflow does: secrets: "npm_token=${{ secrets.GITHUB_TOKEN }}"). It never reaches the final image.
 RUN --mount=type=secret,id=npm_token \
+    --mount=type=bind,target=/context \
     set -eux; \
-    TOKEN="$(cat /run/secrets/npm_token)"; \
-    printf "%s:registry=https://npm.pkg.github.com\n//npm.pkg.github.com/:_authToken=%s\nalways-auth=true\n" "$SCOPE" "$TOKEN" > /tmp/.npmrc; \
-    NPM_CONFIG_USERCONFIG=/tmp/.npmrc npm i -g "${PACKAGE}@${VERSION}"; \
-    rm -f /tmp/.npmrc
+    if [ -n "$PACKAGE_TGZ" ]; then \
+      npm i -g "/context/${PACKAGE_TGZ}"; \
+    else \
+      TOKEN="$(cat /run/secrets/npm_token)"; \
+      printf "%s:registry=https://npm.pkg.github.com\n//npm.pkg.github.com/:_authToken=%s\nalways-auth=true\n" "$SCOPE" "$TOKEN" > /tmp/.npmrc; \
+      NPM_CONFIG_USERCONFIG=/tmp/.npmrc npm i -g "${PACKAGE}@${VERSION}"; \
+      rm -f /tmp/.npmrc; \
+    fi
 
 FROM ${NODE_IMAGE}
 
@@ -67,11 +75,15 @@ RUN set -eux; \
     mkdir -p /root/.kube; \
     echo "fd97de6b91a121428112c52e5fe04a15" > /etc/machine-id
 
-# Only what the hooks run: jq, and dig (dnsutils) for the wait-peer-dns init container.
+# Only what the hooks run: jq, and dig (dnsutils) for the wait-peer-dns init container. The base
+# image's npm, corepack and yarn go: the tool runs on node alone, and no hook in the besu-genesis or
+# besu-node charts calls them.
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends ca-certificates jq dnsutils; \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/*; \
+    rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /opt/yarn-v*; \
+    rm -f /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 COPY --from=build /usr/local/bin/kubectl /usr/local/bin/kubectl
 COPY --from=build /usr/local/aws-cli /usr/local/aws-cli
@@ -83,7 +95,10 @@ RUN set -eux; \
     aws --version; \
     jq --version; \
     dig -v; \
-    quorum-genesis-tool --help >/dev/null
+    quorum-genesis-tool --help >/dev/null; \
+    for c in npm npx yarn yarnpkg corepack; do \
+      if command -v "$c"; then echo "$c is still in the image"; exit 1; fi; \
+    done
 
 # If this image is meant to run the CLI directly:
 ENTRYPOINT ["quorum-genesis-tool"]
